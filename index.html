@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>认知复盘库</title>
+<link rel="stylesheet" href="style.css">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1e3a5f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="认知复盘库">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+</head>
+<body>
+<header>
+  <h1>认知复盘库</h1>
+  <div class="head-btns">
+    <button id="btnSync" title="与私有 Gist 同步">同步</button>
+    <button id="btnSettings">设置</button>
+  </div>
+</header>
+<div id="syncStatus" class="sync-status"></div>
+
+<div class="toolbar">
+  <input id="search" type="search" placeholder="搜索条目（标题/判断/依据/结果/教训）">
+</div>
+
+<nav id="partitions" class="chips"></nav>
+<div class="part-actions">
+  <button id="btnAddPartition">＋ 新建分区</button>
+  <button id="btnRenamePartition">改名</button>
+  <button id="btnDeletePartition">删除分区</button>
+</div>
+
+<main id="list"></main>
+
+<button id="btnAddEntry" class="fab">＋ 记一条</button>
+
+<!-- 条目详情/编辑 -->
+<div id="entryModal" class="modal hidden">
+  <div class="sheet">
+    <h2 id="entryModalTitle">条目</h2>
+    <label>标题<input id="fTitle" type="text" placeholder="一句话标题"></label>
+    <div class="row">
+      <label>日期<input id="fDate" type="date"></label>
+      <label>分区<select id="fPartition"></select></label>
+    </div>
+    <label>当时的判断<textarea id="fJudgment" rows="3"></textarea></label>
+    <label>依据<textarea id="fBasis" rows="3"></textarea></label>
+    <label>后来结果<textarea id="fResult" rows="3" placeholder="还不知道就写：待验证"></textarea></label>
+    <label>修正或教训<textarea id="fLesson" rows="3"></textarea></label>
+    <div id="fMeta" class="meta"></div>
+    <div class="sheet-btns">
+      <button id="btnDeleteEntry" class="danger hidden">删除条目</button>
+      <span class="spacer"></span>
+      <button id="btnCancelEntry">取消</button>
+      <button id="btnSaveEntry" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 设置 -->
+<div id="settingsModal" class="modal hidden">
+  <div class="sheet">
+    <h2>设置</h2>
+    <p class="hint">数据保存在本机浏览器，并可同步到你的私有 Gist。Gist ID 和 token 只存在这台设备的浏览器里，不会写进网站代码。</p>
+    <label>私有 Gist ID<input id="sGistId" type="text" placeholder="例如 a1b2c3d4e5f6..." autocomplete="off"></label>
+    <label>GitHub Token（只需 gist 权限）<input id="sToken" type="password" placeholder="ghp_..." autocomplete="off"></label>
+    <div class="sheet-btns">
+      <button id="btnSaveSettings" class="primary">保存设置</button>
+      <button id="btnSyncNow">立即同步</button>
+    </div>
+    <hr>
+    <h3>导入 / 导出</h3>
+    <p class="hint">导出为 JSON 备份；导入会与现有数据合并（按条目 id 去重，新的覆盖旧的），重复导入种子文件不会产生重复条目。</p>
+    <div class="sheet-btns">
+      <button id="btnExport">导出 JSON</button>
+      <label class="file-btn">导入 JSON<input id="fileImport" type="file" accept=".json,application/json" hidden></label>
+    </div>
+    <div class="sheet-btns"><span class="spacer"></span><button id="btnCloseSettings">关闭</button></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
