@@ -24,7 +24,7 @@
 <div id="syncStatus" class="sync-status"></div>
 
 <div class="toolbar">
-  <input id="search" type="search" placeholder="搜索条目（标题/判断/依据/结果/教训）">
+  <input id="search" type="search" placeholder="搜索条目">
 </div>
 
 <nav id="partitions" class="chips"></nav>
@@ -65,7 +65,6 @@
 <div id="settingsModal" class="modal hidden">
   <div class="sheet">
     <h2>设置</h2>
-    <p class="hint">数据保存在本机浏览器，并可同步到你的私有 Gist。Gist ID 和 token 只存在这台设备的浏览器里，不会写进网站代码。</p>
     <label>私有 Gist ID<input id="sGistId" type="text" placeholder="例如 a1b2c3d4e5f6..." autocomplete="off"></label>
     <label>GitHub Token（只需 gist 权限）<input id="sToken" type="password" placeholder="ghp_..." autocomplete="off"></label>
     <div class="sheet-btns">
@@ -74,7 +73,6 @@
     </div>
     <hr>
     <h3>导入 / 导出</h3>
-    <p class="hint">导出为 JSON 备份；导入会与现有数据合并（按条目 id 去重，新的覆盖旧的），重复导入种子文件不会产生重复条目。</p>
     <div class="sheet-btns">
       <button id="btnExport">导出 JSON</button>
       <label class="file-btn">导入 JSON<input id="fileImport" type="file" accept=".json,application/json" hidden></label>

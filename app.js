@@ -87,15 +87,8 @@ if (typeof document !== 'undefined') {
     let list = entries.filter(e => e.partitionId === currentPartition);
     list = searchEntries(list, kw).sort((x, y) => String(y.date).localeCompare(String(x.date)) || String(y.updatedAt).localeCompare(String(x.updatedAt)));
 
-    if (entries.length === 0) {
-      $('list').innerHTML = `<div class="empty"><b>还没有条目。</b><br>
-        第一次使用：点右上角「设置」→「导入 JSON」，选择 Morrise 发给你的种子文件 <b>cognition-review-seeds.json</b>，15 条初始条目会进入收件箱，每条标了建议分区。然后点「新建分区」建你自己的分区，点开条目改所属分区即可挪过去。<br>
-        也可以直接点右下角「记一条」开始记录。<br>
-        <span style="color:#888">iPhone 上想当 App 用：用 Safari 打开本页，点分享按钮 →「添加到主屏幕」，桌面上就会多一个「认知复盘库」图标，点开是全屏的。</span></div>`;
-      return;
-    }
     if (list.length === 0) {
-      $('list').innerHTML = `<div class="empty">${kw ? '这个分区里没有匹配的条目。' : '这个分区还没有条目。点右下角「记一条」，或去收件箱把条目挪过来。'}</div>`;
+      $('list').innerHTML = '';
       return;
     }
     $('list').innerHTML = list.map(e => `
