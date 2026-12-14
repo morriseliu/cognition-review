@@ -5,6 +5,9 @@ const INBOX_ID = 'inbox';
 const LS_DATA = 'cognition-review-data-v1';
 const LS_SETTINGS = 'cognition-review-settings-v1';
 const GIST_FILE = 'cognition-review-data.json';
+const MAX_IMAGES = 3;        /* 每条最多 3 张图片 */
+const IMG_MAX_EDGE = 1280;   /* 压缩后最长边 px */
+const IMG_JPEG_QUALITY = 0.7;
 
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 9); }
 function nowISO() { return new Date().toISOString(); }
@@ -24,8 +27,29 @@ function mergeList(a, b) {
   }
   return [...map.values()];
 }
+/* 条目图片：旧数据没有 images 字段时按空数组；只保留 data URL，最多 3 张。 */
+function entryImages(e) {
+  if (!e || !Array.isArray(e.images)) return [];
+  return e.images.filter(x => typeof x === 'string' && x.startsWith('data:image/')).slice(0, MAX_IMAGES);
+}
+function addImages(existing, incoming) {
+  const cur = entryImages({ images: existing });
+  const room = Math.max(0, MAX_IMAGES - cur.length);
+  return cur.concat(entryImages({ images: incoming }).slice(0, room));
+}
+function removeImageAt(images, i) {
+  const cur = entryImages({ images });
+  if (i >= 0 && i < cur.length) cur.splice(i, 1);
+  return cur;
+}
+/* 压缩目标尺寸：最长边压到 maxEdge，等比缩放，不放大。 */
+function fitDimensions(w, h, maxEdge) {
+  const scale = Math.min(1, maxEdge / Math.max(w, h));
+  return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)) };
+}
+
 function mergeState(a, b) {
-  const s = { version: 1, partitions: mergeList(a && a.partitions, b && b.partitions), entries: mergeList(a && a.entries, b && b.entries) };
+  const s = { version: 1, partitions: mergeList(a && a.partitions, b && b.partitions), entries: mergeList(a && a.entries, b && b.entries).map(e => ({ ...e, images: entryImages(e) })) };
   if (!s.partitions.some(p => p.id === INBOX_ID && !p.deleted)) {
     s.partitions.push({ id: INBOX_ID, name: '收件箱', createdAt: nowISO(), updatedAt: nowISO() });
   }
@@ -44,13 +68,14 @@ function searchEntries(entries, kw) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, emptyState, mergeState, livePartitions, liveEntries, searchEntries };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions };
 }
 
 if (typeof document !== 'undefined') {
   let state = load();
   let currentPartition = INBOX_ID;
   let editingId = null;
+  let editingImages = [];
   let syncTimer = null;
 
   const $ = id => document.getElementById(id);
@@ -63,10 +88,21 @@ if (typeof document !== 'undefined') {
     } catch (e) { /* 损坏则从空开始，不覆盖原数据前先备份 */ try { localStorage.setItem(LS_DATA + '-corrupt-backup', localStorage.getItem(LS_DATA)); } catch (_) {} }
     return emptyState();
   }
+  /* 本机存储写满时明确报错并返回 false，绝不静默丢数据。 */
+  function persist() {
+    try {
+      localStorage.setItem(LS_DATA, JSON.stringify(state));
+      return true;
+    } catch (e) {
+      alert('保存失败：本机存储已满，图片太多或太大。删掉一些图片后再保存。');
+      return false;
+    }
+  }
   function save() {
-    localStorage.setItem(LS_DATA, JSON.stringify(state));
+    if (!persist()) return false;
     render();
     scheduleSync();
+    return true;
   }
   function settings() {
     try { return JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { return {}; }
@@ -91,19 +127,98 @@ if (typeof document !== 'undefined') {
       $('list').innerHTML = '';
       return;
     }
-    $('list').innerHTML = list.map(e => `
+    $('list').innerHTML = list.map(e => {
+      const imgs = entryImages(e);
+      return `
       <article class="card" data-id="${esc(e.id)}">
         <h3>${esc(e.title)}${e.suggestedPartition && e.partitionId === INBOX_ID ? `<span class="tag">建议：${esc(e.suggestedPartition)}</span>` : ''}</h3>
         <span class="date">${esc(e.date)}</span>
         <p>${esc(e.judgment)}</p>
-      </article>`).join('');
+        ${imgs.length ? `<div class="card-thumbs">${imgs.map(src => `<img class="card-thumb" src="${esc(src)}" alt="条目图片" loading="lazy">`).join('')}</div>` : ''}
+      </article>`;
+    }).join('');
     document.querySelectorAll('.card').forEach(el => el.onclick = () => openEntry(el.dataset.id));
+    document.querySelectorAll('.card-thumb').forEach(img => img.onclick = ev => { ev.stopPropagation(); openLightbox(img.src); });
   }
 
   function fillPartitionSelect(selected) {
     $('fPartition').innerHTML = livePartitions(state)
       .map(p => `<option value="${esc(p.id)}"${p.id === selected ? ' selected' : ''}>${esc(p.name)}</option>`).join('');
   }
+  function openLightbox(src) {
+    $('lightboxImg').src = src;
+    $('lightbox').classList.remove('hidden');
+  }
+  function closeLightbox() {
+    $('lightbox').classList.add('hidden');
+    $('lightboxImg').removeAttribute('src');
+  }
+  $('btnCloseLightbox').onclick = closeLightbox;
+  $('lightbox').onclick = ev => { if (ev.target === $('lightbox')) closeLightbox(); };
+
+  function renderEditImages() {
+    $('fImageList').innerHTML = editingImages.map((src, i) => `
+      <div class="thumb"><img src="${esc(src)}" alt="条目图片" data-i="${i}"><button type="button" class="thumb-del" data-i="${i}" aria-label="删除图片">×</button></div>`).join('');
+    document.querySelectorAll('#fImageList .thumb img').forEach(img => img.onclick = () => openLightbox(editingImages[Number(img.dataset.i)]));
+    document.querySelectorAll('#fImageList .thumb-del').forEach(btn => btn.onclick = () => {
+      editingImages = removeImageAt(editingImages, Number(btn.dataset.i));
+      renderEditImages();
+    });
+    const full = editingImages.length >= MAX_IMAGES;
+    $('fImages').disabled = full;
+    $('btnAddImage').classList.toggle('disabled', full);
+  }
+
+  /* 浏览器端压缩：最长边 1280px、JPEG 0.7，返回 base64 data URL。 */
+  async function compressImage(file) {
+    let source = null, w = 0, h = 0, objectUrl = null;
+    try {
+      try { source = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+      catch (e) { source = null; }
+      if (source) {
+        w = source.width; h = source.height;
+      } else {
+        objectUrl = URL.createObjectURL(file);
+        source = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error('图片读取失败'));
+          img.src = objectUrl;
+        });
+        w = source.naturalWidth; h = source.naturalHeight;
+      }
+      const size = fitDimensions(w, h, IMG_MAX_EDGE);
+      const canvas = document.createElement('canvas');
+      canvas.width = size.width; canvas.height = size.height;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, size.width, size.height);
+      ctx.drawImage(source, 0, 0, size.width, size.height);
+      return canvas.toDataURL('image/jpeg', IMG_JPEG_QUALITY);
+    } finally {
+      if (source && source.close) source.close();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  $('fImages').onchange = async ev => {
+    const files = [...ev.target.files];
+    ev.target.value = '';
+    if (!files.length) return;
+    const room = MAX_IMAGES - editingImages.length;
+    if (room <= 0) { alert('每条最多 ' + MAX_IMAGES + ' 张图片'); return; }
+    const picked = files.slice(0, room);
+    for (const f of picked) {
+      try {
+        editingImages = addImages(editingImages, [await compressImage(f)]);
+        renderEditImages();
+      } catch (e) {
+        alert('图片添加失败：' + (f.name || ''));
+      }
+    }
+    if (files.length > room) alert('每条最多 ' + MAX_IMAGES + ' 张图片，已添加 ' + picked.length + ' 张');
+  };
+
   function openEntry(id) {
     editingId = id || null;
     const e = id ? liveEntries(state).find(x => x.id === id) : null;
@@ -116,10 +231,12 @@ if (typeof document !== 'undefined') {
     $('fResult').value = e ? e.result || '' : '待验证';
     $('fLesson').value = e ? e.lesson || '' : '';
     $('fMeta').innerHTML = e ? [e.suggestedPartition ? '建议分区：' + esc(e.suggestedPartition) : '', e.source ? '来源：' + esc(e.source) : ''].filter(Boolean).join('<br>') : '';
+    editingImages = e ? entryImages(e) : [];
+    renderEditImages();
     $('btnDeleteEntry').classList.toggle('hidden', !e);
     $('entryModal').classList.remove('hidden');
   }
-  function closeEntry() { $('entryModal').classList.add('hidden'); editingId = null; }
+  function closeEntry() { $('entryModal').classList.add('hidden'); editingId = null; editingImages = []; }
 
   $('btnAddEntry').onclick = () => openEntry(null);
   $('btnCancelEntry').onclick = closeEntry;
@@ -130,16 +247,19 @@ if (typeof document !== 'undefined') {
       title, date: $('fDate').value || today(), partitionId: $('fPartition').value,
       judgment: $('fJudgment').value.trim(), basis: $('fBasis').value.trim(),
       result: $('fResult').value.trim() || '待验证', lesson: $('fLesson').value.trim(),
+      images: [...editingImages],
       updatedAt: nowISO()
     };
     if (editingId) {
       const e = state.entries.find(x => x.id === editingId);
       Object.assign(e, data);
     } else {
-      state.entries.push({ id: uid(), createdAt: nowISO(), source: '本人记录', ...data });
+      const entry = { id: uid(), createdAt: nowISO(), source: '本人记录', ...data };
+      state.entries.push(entry);
+      editingId = entry.id; /* 保存失败重试时更新同一条，不重复建 */
     }
     currentPartition = data.partitionId;
-    closeEntry(); save();
+    if (save()) closeEntry(); /* 存储满时留在编辑界面，删图后可再保存 */
   };
   $('btnDeleteEntry').onclick = () => {
     if (!editingId || !confirm('删除这条条目？')) return;
@@ -198,8 +318,12 @@ if (typeof document !== 'undefined') {
       const incoming = JSON.parse(t);
       if (!incoming || !Array.isArray(incoming.entries)) throw new Error('格式不对');
       state = mergeState(state, incoming);
-      save(); setStatus('导入完成，现有 ' + liveEntries(state).length + ' 条条目');
-      $('settingsModal').classList.add('hidden');
+      if (save()) {
+        setStatus('导入完成，现有 ' + liveEntries(state).length + ' 条条目');
+        $('settingsModal').classList.add('hidden');
+      } else {
+        setStatus('导入未保存：本机存储已满，图片太多或太大');
+      }
     }).catch(e => alert('导入失败：' + e.message));
     ev.target.value = '';
   };
@@ -222,7 +346,7 @@ if (typeof document !== 'undefined') {
         body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify(state, null, 2) } } })
       });
       if (!w.ok) throw new Error('写入 Gist 失败 HTTP ' + w.status);
-      localStorage.setItem(LS_DATA, JSON.stringify(state));
+      if (!persist()) { setStatus('已同步到 Gist，但本机存储已满，图片太多或太大'); return; }
       render();
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString());
     } catch (e) {

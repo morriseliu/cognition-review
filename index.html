@@ -51,6 +51,10 @@
     <label>依据<textarea id="fBasis" rows="3"></textarea></label>
     <label>后来结果<textarea id="fResult" rows="3" placeholder="还不知道就写：待验证"></textarea></label>
     <label>修正或教训<textarea id="fLesson" rows="3"></textarea></label>
+    <div class="img-block">
+      <div class="img-head"><span>图片</span><label class="file-btn" id="btnAddImage">添加图片<input id="fImages" type="file" accept="image/*" multiple hidden></label></div>
+      <div id="fImageList" class="thumb-row"></div>
+    </div>
     <div id="fMeta" class="meta"></div>
     <div class="sheet-btns">
       <button id="btnDeleteEntry" class="danger hidden">删除条目</button>
@@ -79,6 +83,12 @@
     </div>
     <div class="sheet-btns"><span class="spacer"></span><button id="btnCloseSettings">关闭</button></div>
   </div>
+</div>
+
+<!-- 图片全屏 -->
+<div id="lightbox" class="lightbox hidden">
+  <button id="btnCloseLightbox" aria-label="关闭">×</button>
+  <img id="lightboxImg" alt="条目图片">
 </div>
 
 <script src="app.js"></script>
