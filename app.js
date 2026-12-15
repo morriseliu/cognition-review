@@ -78,6 +78,34 @@ function isValidStateShape(s) {
   return !!s && typeof s === 'object' && Array.isArray(s.partitions) && Array.isArray(s.entries);
 }
 
+/* 同步诊断：token/Gist ID 粘贴时可能带入空格换行，使用前去掉全部空白，
+   否则请求头非法，Safari 直接抛 TypeError，看起来像网络问题。 */
+function cleanCredential(v) { return String(v || '').replace(/\s+/g, ''); }
+/* fetch 网络层失败（连不上/超时/被墙）在 Safari 抛 TypeError；HTTP 错误是正常返回的响应。 */
+function isNetworkError(e) { return !!e && (e.name === 'TypeError' || e instanceof TypeError); }
+const NETWORK_ERROR_MSG = '连不上 GitHub，检查网络或代理后重试';
+function httpSyncError(step, status) {
+  let msg = step + '失败 HTTP ' + status;
+  if (status === 401 || status === 403) msg += '：token 无效或权限不够';
+  else if (status === 404) msg += '：Gist 不存在或 token 无权访问';
+  return new Error(msg);
+}
+/* 网络层失败自动重试一次（间隔约 2 秒）；HTTP 错误不重试，原样返回响应。 */
+async function fetchWithRetry(fetchFn, url, opts, sleepFn) {
+  try {
+    return await fetchFn(url, opts);
+  } catch (e) {
+    if (!isNetworkError(e)) throw e;
+    await (sleepFn || (ms => new Promise(r => setTimeout(r, ms))))(2000);
+    try {
+      return await fetchFn(url, opts);
+    } catch (e2) {
+      if (isNetworkError(e2)) throw new Error(NETWORK_ERROR_MSG);
+      throw e2;
+    }
+  }
+}
+
 /* Gist 同步切块：GIST_FILE 存清单，状态 JSON 切成多块同存一个 Gist。
    旧版单文件（GIST_FILE 直接是状态 JSON）可读，下次同步自动转切块格式。 */
 function chunkFileName(i) { return 'cognition-review-data-' + String(i).padStart(3, '0') + '.json'; }
@@ -202,7 +230,7 @@ function createStore(io) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG };
 }
 
 if (typeof document !== 'undefined') {
@@ -281,7 +309,10 @@ if (typeof document !== 'undefined') {
     return true;
   }
   function settings() {
-    try { return JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch (e) { return {}; }
+    try {
+      const s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
+      return { gistId: cleanCredential(s.gistId), token: cleanCredential(s.token) };
+    } catch (e) { return {}; }
   }
   function setStatus(msg) { $('syncStatus').textContent = msg; }
 
@@ -484,7 +515,9 @@ if (typeof document !== 'undefined') {
   $('btnCloseSettings').onclick = () => $('settingsModal').classList.add('hidden');
   $('btnSaveSettings').onclick = () => {
     try {
-      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: $('sGistId').value.trim(), token: $('sToken').value.trim() }));
+      const gistId = cleanCredential($('sGistId').value), token = cleanCredential($('sToken').value);
+      $('sGistId').value = gistId; $('sToken').value = token;
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token }));
       setStatus('设置已保存' + limitTag());
     } catch (e) { alert('保存失败：本机存储已满'); }
   };
@@ -520,24 +553,25 @@ if (typeof document !== 'undefined') {
     syncing = true;
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
+    const doFetch = (url, opts) => fetchWithRetry(fetch, url, opts);
     const fetchRawText = async url => {
-      const r = await fetch(url, { headers });
-      if (!r.ok) throw new Error('读取 Gist 失败 HTTP ' + r.status);
+      const r = await doFetch(url, { headers });
+      if (!r.ok) throw httpSyncError('读取', r.status);
       return r.text();
     };
     try {
-      const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
-      if (!r.ok) throw new Error('读取 Gist 失败 HTTP ' + r.status);
+      const r = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
+      if (!r.ok) throw httpSyncError('读取', r.status);
       const gist = await r.json();
       /* 远端残缺/损坏时 readGistState 抛错，中止同步：保留本地，不覆盖远端。 */
       const remote = await readGistState(gist, fetchRawText);
       if (remote) state = mergeState(state, remote);
       const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
-      const w = await fetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
+      const w = await doFetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
         method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      if (!w.ok) throw new Error('写入 Gist 失败 HTTP ' + w.status);
+      if (!w.ok) throw httpSyncError('写入', w.status);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return; }
       render();
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
