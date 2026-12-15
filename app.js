@@ -229,8 +229,21 @@ function createStore(io) {
   return { loadState, persistState, getMode: () => mode };
 }
 
+/* 自动创建 Gist：用 token 建 secret gist，初始文件直接是现有切块格式（清单+块），
+   建完即含当前数据，随后同步读回合并不会冲突。已有 ID 时先确认再建，旧 ID 被替换。 */
+function planAutoCreate(existingId) { return { needsConfirm: !!cleanCredential(existingId) }; }
+async function createGist(fetchFn, token, state, sleepFn) {
+  const headers = { 'Authorization': 'Bearer ' + cleanCredential(token), 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' };
+  const payload = { description: '认知复盘库数据', public: false, files: buildGistWritePayload(state, []).files };
+  const r = await fetchWithRetry(fetchFn, 'https://api.github.com/gists', { method: 'POST', headers, body: JSON.stringify(payload) }, sleepFn);
+  if (!r.ok) throw httpSyncError('创建', r.status);
+  const gist = await r.json();
+  if (!gist || !gist.id) throw new Error('创建失败：GitHub 未返回 Gist ID');
+  return gist.id;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist };
 }
 
 if (typeof document !== 'undefined') {
@@ -546,10 +559,10 @@ if (typeof document !== 'undefined') {
 
   let syncing = false, syncQueued = false;
   async function gistSync() {
-    if (!loaded) return;
+    if (!loaded) return false;
     const s = settings();
-    if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步' + limitTag()); return; }
-    if (syncing) { syncQueued = true; return; }
+    if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步' + limitTag()); return false; }
+    if (syncing) { syncQueued = true; return false; }
     syncing = true;
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
@@ -572,11 +585,13 @@ if (typeof document !== 'undefined') {
         body: JSON.stringify(payload)
       });
       if (!w.ok) throw httpSyncError('写入', w.status);
-      if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return; }
+      if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return false; }
       render();
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
+      return true;
     } catch (e) {
       setStatus('同步失败：' + e.message + limitTag());
+      return false;
     } finally {
       syncing = false;
       if (syncQueued) { syncQueued = false; gistSync(); }
@@ -589,6 +604,27 @@ if (typeof document !== 'undefined') {
   }
   $('btnSync').onclick = gistSync;
   $('btnSyncNow').onclick = () => { $('btnSaveSettings').click(); gistSync(); };
+  $('btnCreateGist').onclick = async () => {
+    if (!loaded) return;
+    const token = cleanCredential($('sToken').value);
+    $('sToken').value = token;
+    if (!token) { setStatus('先填 GitHub Token'); return; }
+    if (planAutoCreate($('sGistId').value).needsConfirm &&
+        !confirm('将新建一个 Gist 并替换当前 Gist ID，本地数据会同步到新 Gist。继续？')) return;
+    const btn = $('btnCreateGist');
+    btn.disabled = true;
+    setStatus('创建 Gist 中…');
+    try {
+      const id = await createGist(fetch, token, state);
+      $('sGistId').value = id;
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: id, token }));
+      if (await gistSync()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
+    } catch (e) {
+      setStatus('创建失败：' + e.message + limitTag());
+    } finally {
+      btn.disabled = false;
+    }
+  };
 
   setStatus('加载中…');
   store.loadState().then(r => {
