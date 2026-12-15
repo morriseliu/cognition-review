@@ -78,9 +78,15 @@ function isValidStateShape(s) {
   return !!s && typeof s === 'object' && Array.isArray(s.partitions) && Array.isArray(s.entries);
 }
 
-/* 同步诊断：token/Gist ID 粘贴时可能带入空格换行，使用前去掉全部空白，
-   否则请求头非法，Safari 直接抛 TypeError，看起来像网络问题。 */
-function cleanCredential(v) { return String(v || '').replace(/\s+/g, ''); }
+/* 同步诊断：token/Gist ID 粘贴时可能带入空格换行、全角字符、中文标点、零宽字符，
+   混进请求头会非法，fetch 发出前直接抛 TypeError，看起来像网络问题（已实测复现）。
+   全角字母数字先转半角救回来（全删会把整个 token 删空），其余只保留合法字符：
+   token 是字母数字下划线（ghp_…/github_pat_…），Gist ID 是字母数字。 */
+function toHalfWidth(s) {
+  return s.replace(/[\uFF01-\uFF5E]/g, c => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\u3000/g, ' ');
+}
+function cleanCredential(v) { return toHalfWidth(String(v || '')).replace(/[^A-Za-z0-9_]/g, ''); }
+function cleanGistId(v) { return toHalfWidth(String(v || '')).replace(/[^A-Za-z0-9]/g, ''); }
 /* fetch 网络层失败（连不上/超时/被墙）在 Safari 抛 TypeError；HTTP 错误是正常返回的响应。 */
 function isNetworkError(e) { return !!e && (e.name === 'TypeError' || e instanceof TypeError); }
 const NETWORK_ERROR_MSG = '连不上 GitHub，检查网络或代理后重试';
@@ -231,7 +237,7 @@ function createStore(io) {
 
 /* 自动创建 Gist：用 token 建 secret gist，初始文件直接是现有切块格式（清单+块），
    建完即含当前数据，随后同步读回合并不会冲突。已有 ID 时先确认再建，旧 ID 被替换。 */
-function planAutoCreate(existingId) { return { needsConfirm: !!cleanCredential(existingId) }; }
+function planAutoCreate(existingId) { return { needsConfirm: !!cleanGistId(existingId) }; }
 async function createGist(fetchFn, token, state, sleepFn) {
   const headers = { 'Authorization': 'Bearer ' + cleanCredential(token), 'Accept': 'application/vnd.github+json', 'Content-Type': 'application/json' };
   const payload = { description: '认知复盘库数据', public: false, files: buildGistWritePayload(state, []).files };
@@ -243,7 +249,7 @@ async function createGist(fetchFn, token, state, sleepFn) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist };
 }
 
 if (typeof document !== 'undefined') {
@@ -324,7 +330,7 @@ if (typeof document !== 'undefined') {
   function settings() {
     try {
       const s = JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}');
-      return { gistId: cleanCredential(s.gistId), token: cleanCredential(s.token) };
+      return { gistId: cleanGistId(s.gistId), token: cleanCredential(s.token) };
     } catch (e) { return {}; }
   }
   function setStatus(msg) { $('syncStatus').textContent = msg; }
@@ -528,7 +534,7 @@ if (typeof document !== 'undefined') {
   $('btnCloseSettings').onclick = () => $('settingsModal').classList.add('hidden');
   $('btnSaveSettings').onclick = () => {
     try {
-      const gistId = cleanCredential($('sGistId').value), token = cleanCredential($('sToken').value);
+      const gistId = cleanGistId($('sGistId').value), token = cleanCredential($('sToken').value);
       $('sGistId').value = gistId; $('sToken').value = token;
       localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId, token }));
       setStatus('设置已保存' + limitTag());
@@ -561,7 +567,8 @@ if (typeof document !== 'undefined') {
   async function gistSync() {
     if (!loaded) return false;
     const s = settings();
-    if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步' + limitTag()); return false; }
+    if (!s.token) { setStatus('先填 GitHub Token' + limitTag()); return false; }
+    if (!s.gistId) { setStatus('未配置 Gist 同步' + limitTag()); return false; }
     if (syncing) { syncQueued = true; return false; }
     syncing = true;
     setStatus('同步中…');
