@@ -248,8 +248,63 @@ async function createGist(fetchFn, token, state, sleepFn) {
   return gist.id;
 }
 
+/* 测试连接（分层诊断）：同步报「连不上 GitHub」时区分卡在哪一层。
+   第一步无请求头 GET api.github.com 根路径（简单请求，无 CORS 预检）测网络直达；
+   第二步带 Authorization 头 GET 目标 Gist（触发预检，与同步同路径）测预检/token/Gist；
+   第三步只报清洗后 token 长度与前 4 位前缀、Gist ID 长度，判断粘贴是否完整，不露完整 token。
+   每步超时 8 秒。返回一两行短句汇总。 */
+async function fetchWithTimeout(fetchFn, url, opts, timeoutMs) {
+  const ms = timeoutMs || 8000;
+  const o = Object.assign({}, opts || {});
+  let ctrl = null, timedOut = false;
+  if (typeof AbortController !== 'undefined') { ctrl = new AbortController(); o.signal = ctrl.signal; }
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+      const err = new Error('timeout'); err.name = 'TimeoutError'; reject(err);
+    }, ms);
+  });
+  try {
+    return await Promise.race([fetchFn(url, o), timeout]);
+  } catch (e) {
+    if (timedOut) { const err = new Error('timeout'); err.name = 'TimeoutError'; throw err; }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function testConnection(fetchFn, gistId, token, timeoutMs) {
+  const id = cleanGistId(gistId), tk = cleanCredential(token);
+  let step1;
+  try {
+    const r = await fetchWithTimeout(fetchFn, 'https://api.github.com/', {}, timeoutMs);
+    step1 = '直连通 HTTP ' + r.status;
+  } catch (e) {
+    step1 = e && e.name === 'TimeoutError' ? '直连超时' : '直连不通（网络层）';
+  }
+  let step2;
+  if (!id) step2 = '带token未测（无Gist ID）';
+  else if (!tk) step2 = '带token未测（无token）';
+  else {
+    try {
+      const headers = { 'Authorization': 'Bearer ' + tk, 'Accept': 'application/vnd.github+json' };
+      const r = await fetchWithTimeout(fetchFn, 'https://api.github.com/gists/' + encodeURIComponent(id), { headers }, timeoutMs);
+      if (r.status === 401 || r.status === 403) step2 = '带token通 HTTP ' + r.status + '（token问题）';
+      else if (r.status === 404) step2 = '带token通 HTTP 404（Gist不存在）';
+      else step2 = '带token通 HTTP ' + r.status;
+    } catch (e) {
+      step2 = e && e.name === 'TimeoutError' ? '带token超时' : '带token不通（网络层）';
+    }
+  }
+  const tokenPart = tk ? 'token ' + tk.length + '位 ' + tk.slice(0, 4) : 'token 未填';
+  const gistPart = 'Gist ID ' + id.length + '位';
+  return [step1, step2, tokenPart, gistPart].join(' · ');
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState, cleanCredential, cleanGistId, isNetworkError, httpSyncError, fetchWithRetry, NETWORK_ERROR_MSG, planAutoCreate, createGist, fetchWithTimeout, testConnection };
 }
 
 if (typeof document !== 'undefined') {
@@ -628,6 +683,19 @@ if (typeof document !== 'undefined') {
       if (await gistSync()) setStatus('已创建 Gist 并同步 · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
       setStatus('创建失败：' + e.message + limitTag());
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  $('btnTestConnection').onclick = async () => {
+    const btn = $('btnTestConnection');
+    btn.disabled = true;
+    $('testResult').textContent = '测试中…';
+    try {
+      /* 测输入框里当前填的值（清洗后），不要求先保存设置。 */
+      $('testResult').textContent = await testConnection(fetch, $('sGistId').value, $('sToken').value);
+    } catch (e) {
+      $('testResult').textContent = '测试失败：' + e.message;
     } finally {
       btn.disabled = false;
     }
