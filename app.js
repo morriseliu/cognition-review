@@ -1,9 +1,13 @@
 'use strict';
-/* 认知复盘库 — 数据只存本机 localStorage + 用户自己的私有 Gist。
-   本文件不含任何个人数据；Gist ID / token 只存在浏览器 localStorage。 */
+/* 认知复盘库 — 条目数据存本机 IndexedDB + 用户自己的私有 Gist。
+   本文件不含任何个人数据；Gist ID / token 只存在浏览器 localStorage。
+   旧版 localStorage 数据迁移到 IndexedDB 后保留原样作备份，不再写入。 */
 const INBOX_ID = 'inbox';
 const LS_DATA = 'cognition-review-data-v1';
 const LS_SETTINGS = 'cognition-review-settings-v1';
+const IDB_NAME = 'cognition-review-db';
+const IDB_STORE = 'kv';
+const IDB_KEY = 'state-v1';
 const GIST_FILE = 'cognition-review-data.json';
 const MAX_IMAGES = 3;        /* 每条最多 3 张图片 */
 const IMG_MAX_EDGE = 1280;   /* 压缩后最长边 px */
@@ -67,12 +71,66 @@ function searchEntries(entries, kw) {
     .some(v => (v || '').toLowerCase().includes(kw)));
 }
 
+function isValidStateShape(s) {
+  return !!s && typeof s === 'object' && Array.isArray(s.partitions) && Array.isArray(s.entries);
+}
+
+/* 存储层：io 由浏览器端注入（IndexedDB + localStorage），Node 测试注入假实现。
+   loadState 规则：
+   - IndexedDB 有合法数据 → 用它，localStorage 旧数据原样保留作备份，不读不写；
+   - IndexedDB 无数据/数据不合法 → 读 localStorage 旧数据迁移写入 IndexedDB，
+     迁移成功后只写 IndexedDB，旧数据冻结作备份，避免双写不一致；
+   - IndexedDB 不可用或迁移写入失败 → 回退 localStorage（mode='ls'），界面提示受限；
+   - localStorage 数据损坏 → 先备份到 corrupt 键，再从空开始。
+   persistState 失败直接抛错，调用方必须提示，绝不静默；
+   IndexedDB 模式下保存失败不改写 localStorage，避免新旧两份数据分叉。 */
+function createStore(io) {
+  let mode = null;
+  async function loadState() {
+    let idbValue = null, idbOk = true;
+    try { idbValue = await io.idbGet(); } catch (e) { idbOk = false; }
+    if (idbOk && isValidStateShape(idbValue)) {
+      mode = 'idb';
+      return { state: mergeState(emptyState(), idbValue), mode, migrated: false };
+    }
+    let raw = null;
+    try { raw = io.lsGet(); } catch (e) { raw = null; }
+    let state = emptyState(), migrated = false;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!isValidStateShape(parsed)) throw new Error('shape');
+        state = mergeState(emptyState(), parsed);
+        migrated = true;
+      } catch (e) {
+        try { io.lsBackupCorrupt(raw); } catch (_) {}
+        state = emptyState();
+      }
+    }
+    if (idbOk) {
+      try {
+        await io.idbPut(state);
+        mode = 'idb';
+        return { state, mode, migrated };
+      } catch (e) { /* 迁移写入失败：回退 localStorage，数据仍在原处 */ }
+    }
+    mode = 'ls';
+    return { state, mode, migrated: false };
+  }
+  async function persistState(state) {
+    if (mode === 'idb') { await io.idbPut(state); return; }
+    io.lsSet(JSON.stringify(state));
+  }
+  return { loadState, persistState, getMode: () => mode };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore };
 }
 
 if (typeof document !== 'undefined') {
-  let state = load();
+  let state = emptyState();
+  let loaded = false;
   let currentPartition = INBOX_ID;
   let editingId = null;
   let editingImages = [];
@@ -81,25 +139,66 @@ if (typeof document !== 'undefined') {
   const $ = id => document.getElementById(id);
   const esc = s => String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-  function load() {
-    try {
-      const raw = localStorage.getItem(LS_DATA);
-      if (raw) return mergeState(emptyState(), JSON.parse(raw));
-    } catch (e) { /* 损坏则从空开始，不覆盖原数据前先备份 */ try { localStorage.setItem(LS_DATA + '-corrupt-backup', localStorage.getItem(LS_DATA)); } catch (_) {} }
-    return emptyState();
+  /* IndexedDB 读写整个 state（含图片 base64）。 */
+  let dbPromise = null;
+  function openDb() {
+    if (!dbPromise) {
+      dbPromise = new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('IndexedDB 不可用')); return; }
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => { req.result.createObjectStore(IDB_STORE); };
+        req.onsuccess = () => {
+          const db = req.result;
+          db.onversionchange = () => db.close();
+          resolve(db);
+        };
+        req.onerror = () => reject(req.error || new Error('IndexedDB 打开失败'));
+        req.onblocked = () => setStatus('加载中…');
+      });
+    }
+    return dbPromise;
   }
-  /* 本机存储写满时明确报错并返回 false，绝不静默丢数据。 */
-  function persist() {
+  async function idbGet() {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+  async function idbPut(value) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(value, IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error('保存失败'));
+      tx.onabort = () => reject(tx.error || new Error('保存失败'));
+    });
+  }
+  const store = createStore({
+    idbGet, idbPut,
+    lsGet: () => localStorage.getItem(LS_DATA),
+    lsSet: v => localStorage.setItem(LS_DATA, v),
+    lsBackupCorrupt: raw => localStorage.setItem(LS_DATA + '-corrupt-backup', raw)
+  });
+  const limitTag = () => store.getMode() === 'ls' ? ' · 本机存储受限' : '';
+
+  /* 本机存储写满/失败时明确报错并返回 false，绝不静默丢数据。 */
+  async function persist() {
     try {
-      localStorage.setItem(LS_DATA, JSON.stringify(state));
+      await store.persistState(state);
       return true;
     } catch (e) {
-      alert('保存失败：本机存储已满，图片太多或太大。删掉一些图片后再保存。');
+      alert('保存失败：本机存储已满');
       return false;
     }
   }
-  function save() {
-    if (!persist()) return false;
+  async function save() {
+    if (!loaded) return false;
+    if (!(await persist())) { render(); return false; } /* 失败也刷新列表，界面与内存一致 */
     render();
     scheduleSync();
     return true;
@@ -220,6 +319,7 @@ if (typeof document !== 'undefined') {
   };
 
   function openEntry(id) {
+    if (!loaded) return;
     editingId = id || null;
     const e = id ? liveEntries(state).find(x => x.id === id) : null;
     $('entryModalTitle').textContent = e ? '条目' : '记一条';
@@ -240,7 +340,7 @@ if (typeof document !== 'undefined') {
 
   $('btnAddEntry').onclick = () => openEntry(null);
   $('btnCancelEntry').onclick = closeEntry;
-  $('btnSaveEntry').onclick = () => {
+  $('btnSaveEntry').onclick = async () => {
     const title = $('fTitle').value.trim();
     if (!title) { alert('先填标题'); return; }
     const data = {
@@ -259,30 +359,33 @@ if (typeof document !== 'undefined') {
       editingId = entry.id; /* 保存失败重试时更新同一条，不重复建 */
     }
     currentPartition = data.partitionId;
-    if (save()) closeEntry(); /* 存储满时留在编辑界面，删图后可再保存 */
+    if (await save()) closeEntry(); /* 保存失败留在编辑界面，可重试 */
   };
-  $('btnDeleteEntry').onclick = () => {
+  $('btnDeleteEntry').onclick = async () => {
     if (!editingId || !confirm('删除这条条目？')) return;
     const e = state.entries.find(x => x.id === editingId);
     e.deleted = true; e.updatedAt = nowISO();
-    closeEntry(); save();
+    if (await save()) closeEntry(); /* 保存失败留在编辑界面，可重试 */
   };
 
-  $('btnAddPartition').onclick = () => {
+  $('btnAddPartition').onclick = async () => {
+    if (!loaded) return;
     const name = prompt('新分区名字：');
     if (!name || !name.trim()) return;
     if (livePartitions(state).some(p => p.name === name.trim())) { alert('已有同名分区'); return; }
     const p = { id: uid(), name: name.trim(), createdAt: nowISO(), updatedAt: nowISO() };
-    state.partitions.push(p); currentPartition = p.id; save();
+    state.partitions.push(p); currentPartition = p.id; await save();
   };
-  $('btnRenamePartition').onclick = () => {
+  $('btnRenamePartition').onclick = async () => {
+    if (!loaded) return;
     if (currentPartition === INBOX_ID) { alert('收件箱不能改名'); return; }
     const p = state.partitions.find(x => x.id === currentPartition);
     const name = prompt('分区新名字：', p.name);
     if (!name || !name.trim()) return;
-    p.name = name.trim(); p.updatedAt = nowISO(); save();
+    p.name = name.trim(); p.updatedAt = nowISO(); await save();
   };
-  $('btnDeletePartition').onclick = () => {
+  $('btnDeletePartition').onclick = async () => {
+    if (!loaded) return;
     if (currentPartition === INBOX_ID) { alert('收件箱不能删除'); return; }
     const p = state.partitions.find(x => x.id === currentPartition);
     const n = liveEntries(state).filter(e => e.partitionId === p.id).length;
@@ -290,7 +393,7 @@ if (typeof document !== 'undefined') {
     if (!confirm(msg)) return;
     for (const e of state.entries) if (!e.deleted && e.partitionId === p.id) { e.partitionId = INBOX_ID; e.updatedAt = nowISO(); }
     p.deleted = true; p.updatedAt = nowISO();
-    currentPartition = INBOX_ID; save();
+    currentPartition = INBOX_ID; await save();
   };
 
   $('search').oninput = render;
@@ -303,34 +406,38 @@ if (typeof document !== 'undefined') {
   };
   $('btnCloseSettings').onclick = () => $('settingsModal').classList.add('hidden');
   $('btnSaveSettings').onclick = () => {
-    localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: $('sGistId').value.trim(), token: $('sToken').value.trim() }));
-    setStatus('设置已保存（只存在这台设备浏览器里）');
+    try {
+      localStorage.setItem(LS_SETTINGS, JSON.stringify({ gistId: $('sGistId').value.trim(), token: $('sToken').value.trim() }));
+      setStatus('设置已保存' + limitTag());
+    } catch (e) { alert('保存失败：本机存储已满'); }
   };
   $('btnExport').onclick = () => {
+    if (!loaded) return;
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = 'cognition-review-export-' + today() + '.json'; a.click();
     URL.revokeObjectURL(a.href);
   };
   $('fileImport').onchange = ev => {
-    const f = ev.target.files[0]; if (!f) return;
-    f.text().then(t => {
+    const f = ev.target.files[0]; if (!f || !loaded) return;
+    f.text().then(async t => {
       const incoming = JSON.parse(t);
       if (!incoming || !Array.isArray(incoming.entries)) throw new Error('格式不对');
       state = mergeState(state, incoming);
-      if (save()) {
-        setStatus('导入完成，现有 ' + liveEntries(state).length + ' 条条目');
+      if (await save()) {
+        setStatus('导入完成，现有 ' + liveEntries(state).length + ' 条条目' + limitTag());
         $('settingsModal').classList.add('hidden');
       } else {
-        setStatus('导入未保存：本机存储已满，图片太多或太大');
+        setStatus('导入未保存：本机存储已满');
       }
     }).catch(e => alert('导入失败：' + e.message));
     ev.target.value = '';
   };
 
   async function gistSync() {
+    if (!loaded) return;
     const s = settings();
-    if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步（设置里填 Gist ID 和 token）；数据已存本机'); return; }
+    if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步' + limitTag()); return; }
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
     try {
@@ -346,11 +453,11 @@ if (typeof document !== 'undefined') {
         body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify(state, null, 2) } } })
       });
       if (!w.ok) throw new Error('写入 Gist 失败 HTTP ' + w.status);
-      if (!persist()) { setStatus('已同步到 Gist，但本机存储已满，图片太多或太大'); return; }
+      if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return; }
       render();
-      setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString());
+      setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
-      setStatus('同步失败：' + e.message + '（数据已存本机，稍后再同步）');
+      setStatus('同步失败：' + e.message + limitTag());
     }
   }
   function scheduleSync() {
@@ -361,6 +468,16 @@ if (typeof document !== 'undefined') {
   $('btnSync').onclick = gistSync;
   $('btnSyncNow').onclick = () => { $('btnSaveSettings').click(); gistSync(); };
 
-  render();
+  setStatus('加载中…');
+  store.loadState().then(r => {
+    state = r.state;
+    loaded = true;
+    render();
+    setStatus(store.getMode() === 'ls' ? '本机存储受限' : '');
+  }).catch(() => {
+    /* loadState 内部已处理 IndexedDB/localStorage 失败；走到这里只剩意外错误，
+       不把空 state 当数据保存，loaded 保持 false，界面只给短提示。 */
+    setStatus('加载失败');
+  });
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 }
