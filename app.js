@@ -9,6 +9,9 @@ const IDB_NAME = 'cognition-review-db';
 const IDB_STORE = 'kv';
 const IDB_KEY = 'state-v1';
 const GIST_FILE = 'cognition-review-data.json';
+const GIST_CHUNK_MAX_BYTES = 800 * 1024; /* Gist API 对 >1MB 文件截断内容，每块控制在 800KB 内 */
+const GIST_CHUNK_RE = /^cognition-review-data-(\d+)\.json$/;
+const GIST_MANIFEST_FORMAT = 'cognition-review-chunked-v1';
 const MAX_IMAGES = 3;        /* 每条最多 3 张图片 */
 const IMG_MAX_EDGE = 1280;   /* 压缩后最长边 px */
 const IMG_JPEG_QUALITY = 0.7;
@@ -75,6 +78,80 @@ function isValidStateShape(s) {
   return !!s && typeof s === 'object' && Array.isArray(s.partitions) && Array.isArray(s.entries);
 }
 
+/* Gist 同步切块：GIST_FILE 存清单，状态 JSON 切成多块同存一个 Gist。
+   旧版单文件（GIST_FILE 直接是状态 JSON）可读，下次同步自动转切块格式。 */
+function chunkFileName(i) { return 'cognition-review-data-' + String(i).padStart(3, '0') + '.json'; }
+function fnv1a(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+/* 按 UTF-8 字节数切分，不拆代理对；拼回与原文逐字一致。 */
+function splitTextByBytes(text, maxBytes) {
+  const chunks = [];
+  let start = 0, bytes = 0, i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i);
+    const chLen = cp > 0xFFFF ? 2 : 1;
+    const chBytes = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    if (bytes + chBytes > maxBytes && i > start) {
+      chunks.push(text.slice(start, i));
+      start = i; bytes = 0;
+    }
+    bytes += chBytes; i += chLen;
+  }
+  if (start < text.length || chunks.length === 0) chunks.push(text.slice(start));
+  return chunks;
+}
+/* 组装 PATCH 的 files：清单 + 全部块；Gist 里多余的旧块设 null 删除，不留残块。 */
+function buildGistWritePayload(state, existingFileNames) {
+  const text = JSON.stringify(state);
+  const chunks = splitTextByBytes(text, GIST_CHUNK_MAX_BYTES);
+  const files = {};
+  files[GIST_FILE] = { content: JSON.stringify({ format: GIST_MANIFEST_FORMAT, chunks: chunks.length, length: text.length, hash: fnv1a(text) }) };
+  chunks.forEach((c, i) => { files[chunkFileName(i)] = { content: c }; });
+  for (const name of existingFileNames || []) {
+    if (GIST_CHUNK_RE.test(name) && !(name in files)) files[name] = null;
+  }
+  return { files };
+}
+async function gistFileText(file, fetchRawText) {
+  if (!file) return null;
+  if (file.truncated || typeof file.content !== 'string') {
+    if (file.raw_url && fetchRawText) return fetchRawText(file.raw_url);
+    throw new Error('远端数据不完整');
+  }
+  return file.content;
+}
+/* 读远端状态：无数据文件返回 null；旧单文件直接解析；切块按清单拼回并校验。
+   任何残缺/损坏都抛错，调用方中止同步，绝不拿本地数据覆盖远端。 */
+async function readGistState(gist, fetchRawText) {
+  const files = (gist && gist.files) || {};
+  const main = files[GIST_FILE];
+  if (!main) {
+    if (Object.keys(files).some(n => GIST_CHUNK_RE.test(n))) throw new Error('远端数据不完整');
+    return null;
+  }
+  const mainText = await gistFileText(main, fetchRawText);
+  let parsed;
+  try { parsed = JSON.parse(mainText); } catch (e) { throw new Error('远端数据损坏'); }
+  if (isValidStateShape(parsed)) return parsed; /* 旧版单文件格式 */
+  if (!parsed || parsed.format !== GIST_MANIFEST_FORMAT || !Number.isInteger(parsed.chunks) || parsed.chunks < 1) {
+    throw new Error('远端数据损坏');
+  }
+  let text = '';
+  for (let i = 0; i < parsed.chunks; i++) {
+    const part = await gistFileText(files[chunkFileName(i)], fetchRawText);
+    if (typeof part !== 'string') throw new Error('远端数据不完整');
+    text += part;
+  }
+  if (text.length !== parsed.length || fnv1a(text) !== parsed.hash) throw new Error('远端数据损坏');
+  let state;
+  try { state = JSON.parse(text); } catch (e) { throw new Error('远端数据损坏'); }
+  if (!isValidStateShape(state)) throw new Error('远端数据损坏');
+  return state;
+}
+
 /* 存储层：io 由浏览器端注入（IndexedDB + localStorage），Node 测试注入假实现。
    loadState 规则：
    - IndexedDB 有合法数据 → 用它，localStorage 旧数据原样保留作备份，不读不写；
@@ -125,7 +202,7 @@ function createStore(io) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore };
+  module.exports = { INBOX_ID, MAX_IMAGES, IMG_MAX_EDGE, IMG_JPEG_QUALITY, GIST_FILE, GIST_CHUNK_MAX_BYTES, emptyState, mergeState, livePartitions, liveEntries, searchEntries, entryImages, addImages, removeImageAt, fitDimensions, isValidStateShape, createStore, chunkFileName, splitTextByBytes, buildGistWritePayload, readGistState };
 }
 
 if (typeof document !== 'undefined') {
@@ -434,23 +511,31 @@ if (typeof document !== 'undefined') {
     ev.target.value = '';
   };
 
+  let syncing = false, syncQueued = false;
   async function gistSync() {
     if (!loaded) return;
     const s = settings();
     if (!s.gistId || !s.token) { setStatus('未配置 Gist 同步' + limitTag()); return; }
+    if (syncing) { syncQueued = true; return; }
+    syncing = true;
     setStatus('同步中…');
     const headers = { 'Authorization': 'Bearer ' + s.token, 'Accept': 'application/vnd.github+json' };
+    const fetchRawText = async url => {
+      const r = await fetch(url, { headers });
+      if (!r.ok) throw new Error('读取 Gist 失败 HTTP ' + r.status);
+      return r.text();
+    };
     try {
       const r = await fetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), { headers });
       if (!r.ok) throw new Error('读取 Gist 失败 HTTP ' + r.status);
       const gist = await r.json();
-      const file = gist.files && gist.files[GIST_FILE];
-      if (file && file.content) {
-        try { state = mergeState(state, JSON.parse(file.content)); } catch (e) { /* 远端损坏则以本地为准推送 */ }
-      }
+      /* 远端残缺/损坏时 readGistState 抛错，中止同步：保留本地，不覆盖远端。 */
+      const remote = await readGistState(gist, fetchRawText);
+      if (remote) state = mergeState(state, remote);
+      const payload = buildGistWritePayload(state, Object.keys(gist.files || {}));
       const w = await fetch('https://api.github.com/gists/' + encodeURIComponent(s.gistId), {
         method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ files: { [GIST_FILE]: { content: JSON.stringify(state, null, 2) } } })
+        body: JSON.stringify(payload)
       });
       if (!w.ok) throw new Error('写入 Gist 失败 HTTP ' + w.status);
       if (!(await persist())) { setStatus('已同步到 Gist，本机保存失败'); return; }
@@ -458,6 +543,9 @@ if (typeof document !== 'undefined') {
       setStatus('已同步到私有 Gist · ' + new Date().toLocaleTimeString() + limitTag());
     } catch (e) {
       setStatus('同步失败：' + e.message + limitTag());
+    } finally {
+      syncing = false;
+      if (syncQueued) { syncQueued = false; gistSync(); }
     }
   }
   function scheduleSync() {
